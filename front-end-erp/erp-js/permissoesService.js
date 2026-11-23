@@ -15,6 +15,7 @@ const PERMISSAO_POR_PAGINA = {
     'financeiro.html': 'finance.view', 'funcionarios.html': 'users.view', 'perfis-acesso.html': 'users.view',
     'empresas.html': 'company.view', 'squads.html': 'squads.view', 'squad-detalhes.html': 'squads.view',
     'okrs.html': 'okrs.view', 'objetivo-detalhes.html': 'okrs.view',
+    'localizacao.html': 'fiscal.view',
 };
 
 export function permissoesEmCache() {
@@ -55,6 +56,7 @@ function injetarMenuAdministracao(info) {
         ['empresas.html', 'Empresa', 'company.view'], ['funcionarios.html', 'Funcionários', 'users.view'],
         ['perfis-acesso.html', 'Perfis de acesso', 'users.view'], ['squads.html', 'Squads', 'squads.view'],
         ['okrs.html', 'OKRs', 'okrs.view'], ['financeiro.html', 'Financeiro', 'finance.view'],
+        ['localizacao.html', 'Localização fiscal', 'fiscal.view'],
     ].filter(([, , p]) => pode(info, p));
     if (!itens.length) return;
     const atual = window.location.pathname.split('/').pop();

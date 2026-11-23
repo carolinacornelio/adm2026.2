@@ -68,7 +68,13 @@ public class PermissaoInterceptor implements HandlerInterceptor {
         r("POST,PUT", "/api/financeiro/*/*/cancelamento", "finance.update"),
         r("GET", "/api/financeiro/**", "finance.view"),
         r("POST", "/api/financeiro/**", "finance.create"),
-        r("PUT,DELETE", "/api/financeiro/**", "finance.update")
+        r("PUT,DELETE", "/api/financeiro/**", "finance.update"),
+        // --- desafio 7: localização fiscal ---
+        r("GET", "/api/localizacao/textos", AUTENTICADA),
+        r("PUT", "/api/localizacao/empresa", "company.update"),
+        r("GET", "/api/localizacao/**", "fiscal.view"),
+        r("GET", "/api/documentos-fiscais/**", "fiscal.view"),
+        r("POST", "/api/documentos-fiscais/**", "fiscal.emit")
     );
 
     private final Autorizacao autorizacao;

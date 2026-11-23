@@ -562,3 +562,254 @@ CREATE TABLE IF NOT EXISTS financeiro_historico (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_financeiro_historico_conta ON financeiro_historico(empresa_id, tipo, conta_id, id DESC);
+
+-- =====================================================================
+-- DESAFIO 7: LOCALIZAÇÃO / PARAMETRIZAÇÃO FISCAL MULTIPAÍS
+-- Tabelas compartilhadas: um único banco e um único conjunto de tabelas
+-- para todos os países e empresas. O que muda de um país para outro está
+-- em LINHAS de configuração (não em código). Valores com confirmado = false
+-- vêm da planilha parametrizacao_fiscal_AR_UY_PY e ainda precisam ser
+-- validados na ARCA (AR), DGI (UY) e DNIT (PY).
+-- Regra de manutenção: nunca editar uma linha de vigência antiga; feche-a
+-- (vigencia_fim) e insira outra. O intervalo [inicio, fim) tem fim exclusivo.
+-- =====================================================================
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+-- ---------- Catálogo global (sem empresa_id) ----------
+CREATE TABLE IF NOT EXISTS moedas (
+    codigo VARCHAR(3) PRIMARY KEY,
+    casas_decimais SMALLINT NOT NULL CHECK (casas_decimais BETWEEN 0 AND 4),
+    simbolo VARCHAR(5) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paises (
+    id VARCHAR(2) PRIMARY KEY,                 -- ISO 3166-1 alfa-2
+    nome VARCHAR(60) NOT NULL,
+    moeda_padrao VARCHAR(3) NOT NULL REFERENCES moedas(codigo),
+    locale_padrao VARCHAR(10) NOT NULL,        -- ex.: es-PY
+    fuso_iana VARCHAR(60) NOT NULL,            -- nome IANA, nunca offset fixo
+    autoridade VARCHAR(20) NOT NULL
+);
+
+-- Textos de interface por idioma. Termos fiscais oficiais (CAE, CFE, KuDE, IVA)
+-- não entram aqui: ficam como a autoridade define.
+CREATE TABLE IF NOT EXISTS traducoes (
+    chave VARCHAR(80) NOT NULL,
+    locale VARCHAR(10) NOT NULL,               -- pt-BR, es, es-PY...
+    texto TEXT NOT NULL,
+    PRIMARY KEY (chave, locale)
+);
+
+-- ---------- Configuração por país, com vigência ----------
+CREATE TABLE IF NOT EXISTS configuracoes_fiscais (
+    pais_id VARCHAR(2) NOT NULL REFERENCES paises(id),
+    vigencia_inicio DATE NOT NULL,
+    vigencia_fim DATE,
+    sistema VARCHAR(20) NOT NULL,              -- WSFE, CFE, SIFEN
+    modelo_autorizacao VARCHAR(30) NOT NULL,   -- PREVIO_TEMPO_REAL, VALIDACAO_DGI, DIFERIDO
+    tipo_id_emissor VARCHAR(10) NOT NULL,      -- CUIT, RUT, RUC
+    regex_id_emissor VARCHAR(200),
+    prazo_transmissao_horas INTEGER,
+    prazo_cancelamento_horas INTEGER,
+    prazo_cancelamento_horas_simples INTEGER,  -- PY: e-Kuatiai (120 h)
+    retencao_anos SMALLINT,
+    formato_data_xml VARCHAR(30) NOT NULL,
+    versao_esquema VARCHAR(10),
+    adaptador VARCHAR(60) NOT NULL,            -- componente Java que fala com a autoridade
+    confirmado BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (pais_id, vigencia_inicio),
+    CHECK (vigencia_fim IS NULL OR vigencia_fim > vigencia_inicio),
+    EXCLUDE USING gist (pais_id WITH =, daterange(vigencia_inicio, vigencia_fim, '[)') WITH &&)
+);
+
+CREATE TABLE IF NOT EXISTS aliquotas_imposto (
+    pais_id VARCHAR(2) NOT NULL REFERENCES paises(id),
+    imposto VARCHAR(10) NOT NULL,              -- IVA
+    codigo VARCHAR(20) NOT NULL,               -- GERAL, REDUZIDA...
+    percentual NUMERIC(7,4) NOT NULL CHECK (percentual BETWEEN 0 AND 1), -- fração: 0,21 = 21%
+    vigencia_inicio DATE NOT NULL,
+    vigencia_fim DATE,
+    confirmado BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (pais_id, imposto, codigo, vigencia_inicio),
+    CHECK (vigencia_fim IS NULL OR vigencia_fim > vigencia_inicio),
+    EXCLUDE USING gist (pais_id WITH =, imposto WITH =, codigo WITH =,
+                        daterange(vigencia_inicio, vigencia_fim, '[)') WITH &&)
+);
+
+CREATE TABLE IF NOT EXISTS tipos_documento_fiscal (
+    pais_id VARCHAR(2) NOT NULL REFERENCES paises(id),
+    codigo_autoridade VARCHAR(10) NOT NULL,
+    nome VARCHAR(60) NOT NULL,
+    discrimina_imposto BOOLEAN,                -- NULL = a confirmar
+    exige_receptor_identificado VARCHAR(40),
+    confirmado BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (pais_id, codigo_autoridade)
+);
+
+CREATE TABLE IF NOT EXISTS campos_obrigatorios (
+    pais_id VARCHAR(2) NOT NULL REFERENCES paises(id),
+    tipo_documento VARCHAR(10) NOT NULL,       -- código do documento ou 'todos'
+    campo VARCHAR(60) NOT NULL,
+    vigencia_inicio DATE NOT NULL DEFAULT DATE '2000-01-01',
+    vigencia_fim DATE,
+    PRIMARY KEY (pais_id, tipo_documento, campo, vigencia_inicio)
+);
+
+-- ---------- Dados iniciais (planilha parametrizacao_fiscal_AR_UY_PY) ----------
+-- 2000-01-01 é um início de vigência PROVISÓRIO: confirmar a data real.
+-- BR entra só no catálogo, para as empresas que já existem (sem regra fiscal).
+INSERT INTO moedas (codigo, casas_decimais, simbolo) VALUES
+    ('BRL', 2, 'R$'), ('ARS', 2, '$'), ('UYU', 2, '$U'), ('PYG', 0, '₲')
+ON CONFLICT (codigo) DO NOTHING;
+
+INSERT INTO paises (id, nome, moeda_padrao, locale_padrao, fuso_iana, autoridade) VALUES
+    ('BR', 'Brasil',    'BRL', 'pt-BR', 'America/Fortaleza',              'SEFAZ'),
+    ('AR', 'Argentina', 'ARS', 'es-AR', 'America/Argentina/Buenos_Aires', 'ARCA'),
+    ('UY', 'Uruguai',   'UYU', 'es-UY', 'America/Montevideo',             'DGI'),
+    ('PY', 'Paraguai',  'PYG', 'es-PY', 'America/Asuncion',               'DNIT')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO configuracoes_fiscais
+    (pais_id, vigencia_inicio, sistema, modelo_autorizacao, tipo_id_emissor,
+     prazo_transmissao_horas, prazo_cancelamento_horas, prazo_cancelamento_horas_simples,
+     retencao_anos, formato_data_xml, versao_esquema, adaptador, confirmado)
+VALUES
+    ('AR', DATE '2000-01-01', 'WSFE',  'PREVIO_TEMPO_REAL', 'CUIT', NULL, NULL, NULL, NULL, 'AAAAMMDD',            NULL,   'ArgentinaWsfeAdapter',  false),
+    ('UY', DATE '2000-01-01', 'CFE',   'VALIDACAO_DGI',     'RUT',  NULL, NULL, NULL, 5,    'AAAA-MM-DD',          '25.1', 'UruguayCfeAdapter',     false),
+    ('PY', DATE '2000-01-01', 'SIFEN', 'DIFERIDO',          'RUC',  72,   48,   120,  5,    'AAAA-MM-DDThh:mm:ss', NULL,   'ParaguaySifenAdapter',  false)
+ON CONFLICT DO NOTHING;
+
+INSERT INTO aliquotas_imposto (pais_id, imposto, codigo, percentual, vigencia_inicio) VALUES
+    ('AR', 'IVA', 'GERAL',    0.2100, DATE '2000-01-01'),
+    ('AR', 'IVA', 'REDUZIDA', 0.1050, DATE '2000-01-01'),
+    ('AR', 'IVA', 'ESPECIAL', 0.2700, DATE '2000-01-01'),
+    ('UY', 'IVA', 'BASICA',   0.2200, DATE '2000-01-01'),
+    ('UY', 'IVA', 'MINIMA',   0.1000, DATE '2000-01-01'),
+    ('PY', 'IVA', 'GERAL',    0.1000, DATE '2000-01-01'),
+    ('PY', 'IVA', 'REDUZIDA', 0.0500, DATE '2000-01-01')
+ON CONFLICT DO NOTHING;
+
+-- Códigos do Paraguai: conferir no Manual Técnico do SIFEN.
+INSERT INTO tipos_documento_fiscal
+    (pais_id, codigo_autoridade, nome, discrimina_imposto, exige_receptor_identificado, confirmado)
+VALUES
+    ('AR', 'A',   'Factura A',             true,  'sim',                 false),
+    ('AR', 'B',   'Factura B',             false, 'conforme valor',      false),
+    ('UY', '101', 'e-Ticket',              false, 'acima de certo valor', false),
+    ('UY', '111', 'e-Factura',             true,  'sim',                 false),
+    ('PY', '1',   'Factura electrónica',   true,  NULL,                  false)
+ON CONFLICT DO NOTHING;
+
+INSERT INTO campos_obrigatorios (pais_id, tipo_documento, campo, vigencia_inicio) VALUES
+    ('AR', 'todos', 'cae_e_vencimento',         DATE '2000-01-01'),
+    ('AR', 'todos', 'condicao_iva_receptor',    DATE '2026-12-01'),  -- obrigatório a partir de 01/12/2026
+    ('UY', 'todos', 'cae_faixa_e_vencimento',   DATE '2000-01-01'),
+    ('UY', 'todos', 'referencia_cfe_original',  DATE '2000-01-01'),  -- notas de crédito/débito
+    ('PY', 'todos', 'cdc',                      DATE '2000-01-01'),
+    ('PY', 'todos', 'data_hora_emissao',        DATE '2000-01-01')
+ON CONFLICT DO NOTHING;
+
+INSERT INTO traducoes (chave, locale, texto) VALUES
+    ('ui.total_geral', 'pt-BR', 'Total geral'),        ('ui.total_geral', 'es', 'Total general'),
+    ('ui.imposto', 'pt-BR', 'Imposto'),                ('ui.imposto', 'es', 'Impuesto'),
+    ('ui.emitido_em', 'pt-BR', 'Emitido em'),          ('ui.emitido_em', 'es', 'Emitido el'),
+    ('ui.base', 'pt-BR', 'Base de cálculo'),           ('ui.base', 'es', 'Base imponible'),
+    ('ui.documento', 'pt-BR', 'Documento'),            ('ui.documento', 'es', 'Comprobante'),
+    ('ui.descricao', 'pt-BR', 'Descrição'),            ('ui.descricao', 'es', 'Descripción'),
+    ('ui.quantidade', 'pt-BR', 'Quantidade'),          ('ui.quantidade', 'es', 'Cantidad'),
+    ('ui.preco_unitario', 'pt-BR', 'Preço unitário'),  ('ui.preco_unitario', 'es', 'Precio unitario'),
+    ('ui.aliquota', 'pt-BR', 'Alíquota'),              ('ui.aliquota', 'es', 'Alícuota'),
+    ('ui.situacao', 'pt-BR', 'Situação'),              ('ui.situacao', 'es', 'Estado'),
+    ('ui.data_fiscal', 'pt-BR', 'Data fiscal'),        ('ui.data_fiscal', 'es', 'Fecha fiscal'),
+    ('ui.hora_local', 'pt-BR', 'Hora local'),          ('ui.hora_local', 'es', 'Hora local'),
+    ('ui.numero', 'pt-BR', 'Número'),                  ('ui.numero', 'es', 'Número'),
+    ('ui.autorizacao', 'pt-BR', 'Autorização'),        ('ui.autorizacao', 'es', 'Autorización'),
+    ('ui.acoes', 'pt-BR', 'Ações'),                    ('ui.acoes', 'es', 'Acciones')
+ON CONFLICT DO NOTHING;
+
+-- ---------- Empresa e usuário ganham país, fuso e idioma ----------
+-- Empresas existentes continuam brasileiras (BR). fuso_iana nulo = fuso do país;
+-- locale do usuário nulo = idioma do país da empresa.
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS pais_id VARCHAR(2) NOT NULL DEFAULT 'BR' REFERENCES paises(id);
+ALTER TABLE empresas ADD COLUMN IF NOT EXISTS fuso_iana VARCHAR(60);
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS locale VARCHAR(10);
+
+-- ---------- Dados do negócio: documentos fiscais por empresa ----------
+-- O documento CONGELA a regra usada (moeda, fuso, versão do esquema, adaptador e,
+-- no item, a alíquota): uma nota emitida não muda se a configuração mudar depois.
+CREATE TABLE IF NOT EXISTS documentos_fiscais (
+    id SERIAL PRIMARY KEY,
+    empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
+    pais_id VARCHAR(2) NOT NULL REFERENCES paises(id),
+    tipo_documento VARCHAR(10) NOT NULL,
+    numero VARCHAR(40),
+    codigo_autorizacao VARCHAR(80),
+    emitido_em_utc TIMESTAMPTZ NOT NULL,       -- o instante
+    data_fiscal DATE NOT NULL,                 -- data local do emissor (período fiscal)
+    fuso_iana VARCHAR(60) NOT NULL,            -- fuso usado para calcular data_fiscal
+    moeda VARCHAR(3) NOT NULL REFERENCES moedas(codigo),
+    locale VARCHAR(10) NOT NULL,
+    sistema VARCHAR(20) NOT NULL,
+    versao_esquema VARCHAR(10),
+    adaptador VARCHAR(60) NOT NULL,
+    total_base NUMERIC(18,4) NOT NULL DEFAULT 0,
+    total_imposto NUMERIC(18,4) NOT NULL DEFAULT 0,
+    total NUMERIC(18,4) NOT NULL DEFAULT 0,
+    status VARCHAR(20) NOT NULL DEFAULT 'RASCUNHO'
+        CHECK (status IN ('RASCUNHO','AUTORIZADO','PENDENTE','REJEITADO','CANCELADO')),
+    mensagem_autoridade VARCHAR(300),
+    usuario_id INTEGER,
+    cancelado_em TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (pais_id, tipo_documento) REFERENCES tipos_documento_fiscal(pais_id, codigo_autoridade),
+    FOREIGN KEY (usuario_id, empresa_id) REFERENCES usuarios(id, empresa_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_documentos_fiscais_id_empresa ON documentos_fiscais(id, empresa_id);
+CREATE INDEX IF NOT EXISTS idx_documentos_fiscais_data ON documentos_fiscais(empresa_id, data_fiscal);
+
+-- A chave estrangeira composta impede que um item aponte para documento de outra empresa.
+CREATE TABLE IF NOT EXISTS documento_fiscal_itens (
+    empresa_id INTEGER NOT NULL,
+    documento_id INTEGER NOT NULL,
+    item_seq SMALLINT NOT NULL,
+    descricao VARCHAR(200) NOT NULL,
+    quantidade NUMERIC(14,4) NOT NULL CHECK (quantidade > 0),
+    preco_unitario NUMERIC(18,4) NOT NULL CHECK (preco_unitario >= 0),  -- sem imposto
+    imposto VARCHAR(10) NOT NULL DEFAULT 'IVA',
+    aliquota_codigo VARCHAR(20) NOT NULL,
+    aliquota_percentual NUMERIC(7,4) NOT NULL,  -- CÓPIA da alíquota usada na emissão
+    base NUMERIC(18,4) NOT NULL,
+    valor_imposto NUMERIC(18,4) NOT NULL,
+    PRIMARY KEY (empresa_id, documento_id, item_seq),
+    FOREIGN KEY (documento_id, empresa_id) REFERENCES documentos_fiscais(id, empresa_id) ON DELETE CASCADE
+);
+
+-- Row-Level Security: filtra por app.empresa_id (o serviço fiscal define a variável
+-- em cada transação). Só tem efeito quando a aplicação conecta com um papel que NÃO
+-- é dono das tabelas nem superusuário; o filtro por empresa_id no código continua valendo.
+ALTER TABLE documentos_fiscais ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documento_fiscal_itens ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_empresa ON documentos_fiscais;
+CREATE POLICY p_empresa ON documentos_fiscais
+    USING (empresa_id = NULLIF(current_setting('app.empresa_id', true), '')::INTEGER)
+    WITH CHECK (empresa_id = NULLIF(current_setting('app.empresa_id', true), '')::INTEGER);
+DROP POLICY IF EXISTS p_empresa ON documento_fiscal_itens;
+CREATE POLICY p_empresa ON documento_fiscal_itens
+    USING (empresa_id = NULLIF(current_setting('app.empresa_id', true), '')::INTEGER)
+    WITH CHECK (empresa_id = NULLIF(current_setting('app.empresa_id', true), '')::INTEGER);
+
+-- ---------- Permissões do módulo fiscal ----------
+INSERT INTO permissoes(codigo, modulo, descricao) VALUES
+ ('fiscal.view', 'Fiscal', 'Consultar a configuração fiscal do país e os documentos fiscais'),
+ ('fiscal.emit', 'Fiscal', 'Emitir e cancelar documentos fiscais')
+ON CONFLICT (codigo) DO UPDATE SET modulo = EXCLUDED.modulo, descricao = EXCLUDED.descricao;
+INSERT INTO perfis_modelo_permissoes(chave, permissao_codigo) VALUES
+ ('PROPRIETARIO','fiscal.view'), ('PROPRIETARIO','fiscal.emit'),
+ ('GERENTE','fiscal.view'), ('GERENTE','fiscal.emit'),
+ ('VENDEDOR','fiscal.view'), ('VENDEDOR','fiscal.emit'),
+ ('FINANCEIRO','fiscal.view'), ('FINANCEIRO','fiscal.emit')
+ON CONFLICT DO NOTHING;
+INSERT INTO perfil_permissoes(perfil_id, permissao_id)
+SELECT pa.id, pe.id FROM perfis_acesso pa CROSS JOIN permissoes pe
+ WHERE pa.chave_sistema = 'PROPRIETARIO' AND pe.codigo IN ('fiscal.view','fiscal.emit')
+ON CONFLICT DO NOTHING;

@@ -57,3 +57,11 @@
 
 /* Campos condicionais do formulário (atributo hidden precisa prevalecer sobre display:flex). */
 .campo[hidden]{display:none!important}
+
+/* Localização fiscal (desafio 7) */
+.status-alerta{background:#fef3c7;color:#92400e}
+.loc-secao{margin-top:22px}
+.loc-secao h2{font-size:16px;margin:0 0 10px}
+.loc-secao>p{color:#6b7280;font-size:.9rem;margin:0 0 10px}
+.loc-valor{font-variant-numeric:tabular-nums;white-space:nowrap}
+.loc-msg-autoridade{font-size:.85rem;color:#475467;overflow-wrap:anywhere}
